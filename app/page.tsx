@@ -1,17 +1,16 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import * as XLSX from "xlsx";
 
-const COL_DATE_TIME = 1; // B - Date Time
+const COL_DATE_TIME = 1; // B - Date & Time
 const COL_TRANSACTION_ID = 4; // E - Transaction ID
-const COL_TRANSACTION_TYPE = 6; // G - NORMAL
+const COL_TRANSACTION_TYPE = 6; // G - Transaction Type
 const COL_CATEGORY = 13; // N - Product Category (L1)
 const COL_PRODUCT_NAME = 16; // Q - Product Name
 const COL_QTY = 18; // S - Qty
 const COL_PRICE = 20; // U - Product Sales Price
 
-const VALID_CATEGORIES = new Set(["OPTICAL", "SUNGLASS"]);
 const USD_TO_KRW = 1560;
 
 const REPORT_TYPES = [
@@ -23,10 +22,14 @@ const REPORT_TYPES = [
 
 const LANGUAGES = ["English", "Korean", "Bilingual"] as const;
 
-type CategoryKey = "SUNGLASS" | "OPTICAL";
-
 type TopProduct = {
-  productName: string;
+  name: string;
+  qty: number;
+};
+
+type HourlySales = {
+  hour: number;
+  label: string;
   qty: number;
 };
 
@@ -34,29 +37,35 @@ type ReportData = {
   totalSales: number;
   totalUnitsSold: number;
   transactionCount: number;
-  categoryUnits: Record<CategoryKey, number>;
-  hourlyUnits: number[];
+  categoryUnits: {
+    SUNGLASS: number;
+    OPTICAL: number;
+  };
+  hourlySales: HourlySales[];
   topProducts: TopProduct[];
 };
 
-function normalizeText(value: unknown) {
+function normalizeText(value: unknown): string {
   return String(value ?? "").trim().toUpperCase();
 }
 
-function parseNumber(value: unknown) {
-  if (typeof value === "number") return value;
-  const cleaned = String(value ?? "").replace(/[^0-9.-]/g, "");
-  return Number(cleaned) || 0;
+function toNumber(value: unknown): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  const cleaned = String(value ?? "").replace(/,/g, "").trim();
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function getHourFromExcelValue(value: unknown): number | null {
-  if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    return value.getHours();
-  }
+function isValidCategory(category: string): boolean {
+  return category === "OPTICAL" || category === "SUNGLASS";
+}
+
+function getHourFromExcelDateTime(value: unknown): number | null {
+  if (value instanceof Date) return value.getHours();
 
   if (typeof value === "number") {
-    const totalMinutes = Math.round((value % 1) * 24 * 60);
-    return Math.floor(totalMinutes / 60);
+    const parsed = XLSX.SSF.parse_date_code(value);
+    if (parsed && typeof parsed.H === "number") return parsed.H;
   }
 
   const text = String(value ?? "").trim();
@@ -68,80 +77,119 @@ function getHourFromExcelValue(value: unknown): number | null {
   const match = text.match(/(\d{1,2}):(\d{2})/);
   if (match) {
     const hour = Number(match[1]);
-    if (hour >= 0 && hour <= 23) return hour;
+    if (Number.isFinite(hour) && hour >= 0 && hour <= 23) return hour;
   }
 
   return null;
 }
 
-async function calculateReportData(file: File): Promise<ReportData> {
+function formatUSD(value: number): string {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
+  }).format(value);
+}
+
+function formatKRW(value: number): string {
+  return new Intl.NumberFormat("ko-KR", {
+    style: "currency",
+    currency: "KRW",
+    maximumFractionDigits: 0,
+  }).format(value);
+}
+
+function formatNumber(value: number): string {
+  return new Intl.NumberFormat("en-US", {
+    maximumFractionDigits: 0,
+  }).format(value);
+}
+
+async function analyzeExcel(file: File): Promise<ReportData> {
   const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, {
-    type: "array",
-    cellDates: true,
-  });
-  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+  const workbook = XLSX.read(buffer, { type: "array", cellDates: true });
+  const firstSheetName = workbook.SheetNames[0];
+
+  if (!firstSheetName) {
+    return {
+      totalSales: 0,
+      totalUnitsSold: 0,
+      transactionCount: 0,
+      categoryUnits: { SUNGLASS: 0, OPTICAL: 0 },
+      hourlySales: Array.from({ length: 10 }, (_, index) => ({
+        hour: 10 + index,
+        label: `${10 + index}:00`,
+        qty: 0,
+      })),
+      topProducts: [],
+    };
+  }
+
+  const sheet = workbook.Sheets[firstSheetName];
   const rows = XLSX.utils.sheet_to_json(sheet, {
     header: 1,
     defval: "",
-    raw: true,
+    raw: false,
   }) as unknown[][];
 
   let totalSales = 0;
   let totalUnitsSold = 0;
+  const categoryUnits = { SUNGLASS: 0, OPTICAL: 0 };
   const transactionSet = new Set<string>();
-  const categoryUnits: Record<CategoryKey, number> = {
-    SUNGLASS: 0,
-    OPTICAL: 0,
-  };
-  const hourlyUnits = Array.from({ length: 10 }, () => 0); // 10:00 - 19:00
   const productQtyMap = new Map<string, number>();
+  const hourlyMap = new Map<number, number>();
+
+  for (let hour = 10; hour <= 19; hour += 1) {
+    hourlyMap.set(hour, 0);
+  }
 
   for (const row of rows) {
     const category = normalizeText(row[COL_CATEGORY]);
-    if (!VALID_CATEGORIES.has(category)) continue;
+    if (!isValidCategory(category)) continue;
 
-    const qty = parseNumber(row[COL_QTY]);
-    const price = parseNumber(row[COL_PRICE]);
-    const transactionType = normalizeText(row[COL_TRANSACTION_TYPE]);
+    const qty = toNumber(row[COL_QTY]);
+    const price = toNumber(row[COL_PRICE]);
+    const productName = String(row[COL_PRODUCT_NAME] ?? "").trim();
     const transactionId = String(row[COL_TRANSACTION_ID] ?? "").trim();
+    const transactionType = normalizeText(row[COL_TRANSACTION_TYPE]);
 
     totalSales += qty * Math.abs(price);
     totalUnitsSold += qty;
 
-    if (
-      transactionType === "NORMAL" &&
-      transactionId !== "" &&
-      (category === "OPTICAL" || category === "SUNGLASS")
-    ) {
+    if (category === "SUNGLASS") {
+      categoryUnits.SUNGLASS += qty;
+    } else if (category === "OPTICAL") {
+      categoryUnits.OPTICAL += qty;
+    }
+
+    if (transactionType === "NORMAL" && transactionId) {
       transactionSet.add(transactionId);
     }
 
-    // Category sales must match Total Units Sold.
-    // Therefore, categoryUnits uses the same logic as totalUnitsSold:
-    // include both positive sales and negative refund quantities.
-    categoryUnits[category] += qty;
-
-    // Hourly sales flow is based on positive sales only.
-    if (qty > 0) {
-      const hour = getHourFromExcelValue(row[COL_DATE_TIME]);
-      if (hour !== null && hour >= 10 && hour <= 19) {
-        hourlyUnits[hour - 10] += qty;
-      }
-    }
-
-    // Product ranking must match Total Units Sold when all products are summed.
-    // Therefore, productQtyMap uses the same net quantity logic as totalUnitsSold:
-    // include both positive sales and negative refund quantities.
-    const productName = String(row[COL_PRODUCT_NAME] ?? "").trim();
     if (productName) {
       productQtyMap.set(productName, (productQtyMap.get(productName) ?? 0) + qty);
     }
+
+    if (qty > 0) {
+      const hour = getHourFromExcelDateTime(row[COL_DATE_TIME]);
+      if (hour !== null && hour >= 10 && hour <= 18) {
+        hourlyMap.set(hour, (hourlyMap.get(hour) ?? 0) + qty);
+      }
+    }
   }
 
-  const topProducts = Array.from(productQtyMap.entries())
-    .map(([productName, qty]) => ({ productName, qty }))
-    .filter((product) => product.qty !== 0)
+  const hourlySales: HourlySales[] = Array.from({ length: 10 }, (_, index) => {
+    const hour = 10 + index;
+    return {
+      hour,
+      label: `${hour}:00`,
+      qty: hourlyMap.get(hour) ?? 0,
+    };
+  });
+
+  const topProducts: TopProduct[] = Array.from(productQtyMap.entries())
+    .map(([name, qty]) => ({ name, qty }))
+    .filter((item) => item.qty !== 0)
     .sort((a, b) => b.qty - a.qty)
     .slice(0, 10);
 
@@ -150,185 +198,117 @@ async function calculateReportData(file: File): Promise<ReportData> {
     totalUnitsSold,
     transactionCount: transactionSet.size,
     categoryUnits,
-    hourlyUnits,
+    hourlySales,
     topProducts,
   };
 }
 
-function formatUSD(value: number) {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
-  }).format(value);
-}
-
-function formatKRW(value: number) {
-  return new Intl.NumberFormat("ko-KR", {
-    style: "currency",
-    currency: "KRW",
-    maximumFractionDigits: 0,
-  }).format(value);
-}
-
-function formatNumber(value: number) {
-  return new Intl.NumberFormat("en-US", {
-    maximumFractionDigits: 0,
-  }).format(value);
-}
-
-function CategoryPieChart({ categoryUnits }: { categoryUnits: Record<CategoryKey, number> }) {
-  const sunglass = categoryUnits.SUNGLASS;
-  const optical = categoryUnits.OPTICAL;
-  const total = sunglass + optical;
-  const sunglassPercent = total > 0 ? (sunglass / total) * 100 : 0;
-  const opticalPercent = total > 0 ? (optical / total) * 100 : 0;
-
-  const radius = 42;
+function PieChart({ sunglasses, optical }: { sunglasses: number; optical: number }) {
+  const safeSunglasses = Math.max(0, sunglasses);
+  const safeOptical = Math.max(0, optical);
+  const total = safeSunglasses + safeOptical;
+  const sunglassesPercent = total > 0 ? safeSunglasses / total : 0;
+  const radius = 54;
   const circumference = 2 * Math.PI * radius;
-  const sunglassDash = total > 0 ? (sunglass / total) * circumference : 0;
-  const opticalDash = total > 0 ? (optical / total) * circumference : 0;
+  const sunglassesDash = circumference * sunglassesPercent;
+  const opticalDash = circumference - sunglassesDash;
 
   return (
-    <div className="flex items-center gap-6">
-      <svg viewBox="0 0 120 120" className="h-28 w-28 shrink-0 print:h-24 print:w-24">
-        <circle cx="60" cy="60" r={radius} fill="none" stroke="#e5e7eb" strokeWidth="20" />
+    <div className="flex items-center justify-center gap-6">
+      <svg width="150" height="150" viewBox="0 0 150 150" className="shrink-0">
+        <circle cx="75" cy="75" r={radius} fill="none" stroke="#f97316" strokeWidth="24" />
         {total > 0 && (
-          <>
-            <circle
-              cx="60"
-              cy="60"
-              r={radius}
-              fill="none"
-              stroke="#2563eb"
-              strokeWidth="20"
-              strokeDasharray={`${sunglassDash} ${circumference - sunglassDash}`}
-              strokeDashoffset={circumference * 0.25}
-              strokeLinecap="butt"
-            />
-            <circle
-              cx="60"
-              cy="60"
-              r={radius}
-              fill="none"
-              stroke="#f97316"
-              strokeWidth="20"
-              strokeDasharray={`${opticalDash} ${circumference - opticalDash}`}
-              strokeDashoffset={circumference * 0.25 - sunglassDash}
-              strokeLinecap="butt"
-            />
-          </>
+          <circle
+            cx="75"
+            cy="75"
+            r={radius}
+            fill="none"
+            stroke="#2563eb"
+            strokeWidth="24"
+            strokeDasharray={`${sunglassesDash} ${opticalDash}`}
+            strokeDashoffset={circumference * 0.25}
+            strokeLinecap="butt"
+            transform="rotate(-90 75 75)"
+          />
         )}
-        <text x="60" y="56" textAnchor="middle" className="fill-zinc-900 text-[13px] font-bold">
+        <text x="75" y="71" textAnchor="middle" className="fill-zinc-900 text-[15px] font-bold">
           {formatNumber(total)}
         </text>
-        <text x="60" y="72" textAnchor="middle" className="fill-zinc-500 text-[9px]">
+        <text x="75" y="90" textAnchor="middle" className="fill-zinc-500 text-[10px]">
           ea
         </text>
       </svg>
 
       <div className="space-y-3 text-sm">
         <div>
-          <div className="flex items-center gap-2 font-semibold text-zinc-900">
+          <div className="flex items-center gap-2">
             <span className="h-3 w-3 rounded-full bg-blue-600" />
-            SUNGLASS
+            <span className="font-medium text-zinc-700">SUNGLASS</span>
           </div>
-          <p className="mt-1 text-zinc-600">
-            {formatNumber(sunglass)} ea · {sunglassPercent.toFixed(1)}%
-          </p>
+          <p className="mt-1 text-zinc-500">{formatNumber(sunglasses)} ea</p>
         </div>
         <div>
-          <div className="flex items-center gap-2 font-semibold text-zinc-900">
+          <div className="flex items-center gap-2">
             <span className="h-3 w-3 rounded-full bg-orange-500" />
-            OPTICAL
+            <span className="font-medium text-zinc-700">OPTICAL</span>
           </div>
-          <p className="mt-1 text-zinc-600">
-            {formatNumber(optical)} ea · {opticalPercent.toFixed(1)}%
-          </p>
+          <p className="mt-1 text-zinc-500">{formatNumber(optical)} ea</p>
         </div>
       </div>
     </div>
   );
 }
 
-function HourlySalesFlow({ hourlyUnits }: { hourlyUnits: number[] }) {
-  const labels = ["10", "11", "12", "13", "14", "15", "16", "17", "18", "19"];
-  const width = 430;
-  const height = 210;
-  const padding = { top: 24, right: 16, bottom: 34, left: 32 };
-  const chartWidth = width - padding.left - padding.right;
-  const chartHeight = height - padding.top - padding.bottom;
-  const maxValue = Math.max(...hourlyUnits, 1);
+function HourlyLineChart({ data }: { data: HourlySales[] }) {
+  const width = 760;
+  const height = 220;
+  const paddingX = 42;
+  const paddingY = 28;
+  const chartWidth = width - paddingX * 2;
+  const chartHeight = height - paddingY * 2;
+  const maxQty = Math.max(1, ...data.map((item) => item.qty));
 
-  const points = hourlyUnits.map((value, index) => {
-    const x = padding.left + (chartWidth / (hourlyUnits.length - 1)) * index;
-    const y = padding.top + chartHeight - (value / maxValue) * chartHeight;
-    return { x, y, value };
+  const points = data.map((item, index) => {
+    const x = paddingX + (chartWidth / Math.max(1, data.length - 1)) * index;
+    const y = paddingY + chartHeight - (item.qty / maxQty) * chartHeight;
+    return { ...item, x, y };
   });
 
-  const path = points.map((point, index) => `${index === 0 ? "M" : "L"} ${point.x} ${point.y}`).join(" ");
+  const linePath = points
+    .map((point, index) => `${index === 0 ? "M" : "L"} ${point.x} ${point.y}`)
+    .join(" ");
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} className="h-52 w-full print:h-44">
-      <line x1={padding.left} y1={padding.top} x2={padding.left} y2={padding.top + chartHeight} stroke="#d4d4d8" strokeWidth="1" />
-      <line x1={padding.left} y1={padding.top + chartHeight} x2={padding.left + chartWidth} y2={padding.top + chartHeight} stroke="#d4d4d8" strokeWidth="1" />
-      <path d={path} fill="none" stroke="#2563eb" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
-      {points.map((point, index) => (
-        <g key={labels[index]}>
-          <circle cx={point.x} cy={point.y} r="4.5" fill="#2563eb" />
-          <text x={point.x} y={point.y - 10} textAnchor="middle" className="fill-zinc-700 text-[11px] font-semibold">
-            {point.value}
-          </text>
-          <text x={point.x} y={padding.top + chartHeight + 22} textAnchor="middle" className="fill-zinc-500 text-[10px]">
-            {labels[index]}
-          </text>
-        </g>
-      ))}
-    </svg>
-  );
-}
+    <div className="w-full overflow-hidden">
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full" preserveAspectRatio="none">
+        {[0, 0.25, 0.5, 0.75, 1].map((ratio) => {
+          const y = paddingY + chartHeight * ratio;
+          return <line key={ratio} x1={paddingX} y1={y} x2={width - paddingX} y2={y} stroke="#e4e4e7" strokeWidth="1" />;
+        })}
 
-function TopProductsTable({ products }: { products: TopProduct[] }) {
-  return (
-    <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white">
-      <table className="w-full text-left text-sm print:text-[11px]">
-        <thead className="bg-zinc-50 text-xs uppercase tracking-wide text-zinc-500 print:text-[9px]">
-          <tr>
-            <th className="px-4 py-3 print:px-3 print:py-2">Product Name</th>
-            <th className="px-4 py-3 text-right print:px-3 print:py-2">Qty</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-zinc-100">
-          {products.length > 0 ? (
-            products.map((product) => (
-              <tr key={product.productName}>
-                <td className="px-4 py-2 font-medium text-zinc-900 print:px-3 print:py-1.5">{product.productName}</td>
-                <td className="px-4 py-2 text-right font-semibold text-zinc-900 print:px-3 print:py-1.5">{formatNumber(product.qty)}</td>
-              </tr>
-            ))
-          ) : (
-            <tr>
-              <td colSpan={2} className="px-4 py-6 text-center text-zinc-500">
-                No product data
-              </td>
-            </tr>
-          )}
-        </tbody>
-      </table>
+        <path d={linePath} fill="none" stroke="#2563eb" strokeWidth="4" strokeLinejoin="round" strokeLinecap="round" />
+
+        {points.map((point) => (
+          <g key={point.label}>
+            <circle cx={point.x} cy={point.y} r="5" fill="#2563eb" />
+            <text x={point.x} y={height - 8} textAnchor="middle" className="fill-zinc-500 text-[11px]">
+              {point.label}
+            </text>
+          </g>
+        ))}
+      </svg>
     </div>
   );
 }
 
 export default function Home() {
   const [file, setFile] = useState<File | null>(null);
-  const [reportData, setReportData] = useState<ReportData | null>(null);
   const [footfall, setFootfall] = useState("");
-  const [footfallKpi, setFootfallKpi] = useState<number | null>(null);
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
   const [reportType, setReportType] = useState<string>(REPORT_TYPES[0]);
   const [language, setLanguage] = useState<string>(LANGUAGES[0]);
+  const [reportData, setReportData] = useState<ReportData | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const handleFile = useCallback((selected: File | null) => {
@@ -342,12 +322,11 @@ export default function Home() {
     if (valid) {
       setFile(selected);
       setReportData(null);
-      setFootfallKpi(null);
     }
   }, []);
 
   const onDrop = useCallback(
-    (event: React.DragEvent) => {
+    (event: React.DragEvent<HTMLDivElement>) => {
       event.preventDefault();
       setIsDragging(false);
       handleFile(event.dataTransfer.files[0] ?? null);
@@ -355,12 +334,12 @@ export default function Home() {
     [handleFile],
   );
 
-  const onDragOver = useCallback((event: React.DragEvent) => {
+  const onDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragging(true);
   }, []);
 
-  const onDragLeave = useCallback((event: React.DragEvent) => {
+  const onDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragging(false);
   }, []);
@@ -369,116 +348,119 @@ export default function Home() {
     if (!file) return;
     setIsGenerating(true);
     try {
-      const data = await calculateReportData(file);
+      const data = await analyzeExcel(file);
       setReportData(data);
-      setFootfallKpi(footfall ? Number(footfall) : 0);
     } finally {
       setIsGenerating(false);
     }
-  }, [file, footfall]);
+  }, [file]);
 
   const handlePrint = useCallback(() => {
     window.print();
   }, []);
 
-  const metrics = useMemo(() => {
-    if (!reportData || footfallKpi === null) return null;
-    const totalSalesKRW = reportData.totalSales * USD_TO_KRW;
-    const conversionRate = footfallKpi > 0 ? (reportData.transactionCount / footfallKpi) * 100 : 0;
-    const customerSpendUSD = reportData.transactionCount > 0 ? reportData.totalSales / reportData.transactionCount : 0;
-    const customerSpendKRW = customerSpendUSD * USD_TO_KRW;
+  const footfallNumber = toNumber(footfall);
+  const transactionCount = reportData?.transactionCount ?? 0;
+  const totalSales = reportData?.totalSales ?? 0;
+  const totalSalesKRW = totalSales * USD_TO_KRW;
+  const customerSpendUSD = transactionCount > 0 ? totalSales / transactionCount : 0;
+  const customerSpendKRW = customerSpendUSD * USD_TO_KRW;
+  const conversionRate = footfallNumber > 0 && transactionCount > 0 ? (transactionCount / footfallNumber) * 100 : 0;
 
-    return [
-      { label: "전체 매출(USD)", value: formatUSD(reportData.totalSales) },
-      { label: "전체 매출(KRW)", value: formatKRW(totalSalesKRW) },
-      { label: "전체 판매 수량", value: `${formatNumber(reportData.totalUnitsSold)} ea` },
-      { label: "입점객", value: `${formatNumber(footfallKpi)} 명` },
-      { label: "거래 건수", value: formatNumber(reportData.transactionCount) },
-      { label: "전환률", value: `${conversionRate.toFixed(1)}%` },
-      { label: "객단가(USD)", value: formatUSD(customerSpendUSD) },
-      { label: "객단가(KRW)", value: formatKRW(customerSpendKRW) },
-    ];
-  }, [reportData, footfallKpi]);
+  const kpiItems = reportData
+    ? [
+        { label: "전체 매출(USD)", value: formatUSD(totalSales) },
+        { label: "전체 매출(KRW)", value: formatKRW(totalSalesKRW) },
+        { label: "전체 판매 수량", value: `${formatNumber(reportData.totalUnitsSold)} ea` },
+        { label: "입점객", value: `${formatNumber(footfallNumber)} 명` },
+        { label: "거래 건수", value: formatNumber(transactionCount) },
+        { label: "전환률", value: `${conversionRate.toFixed(1)}%` },
+        { label: "객단가(USD)", value: formatUSD(customerSpendUSD) },
+        { label: "객단가(KRW)", value: formatKRW(customerSpendKRW) },
+      ]
+    : [];
 
   const selectClass =
     "w-full appearance-none rounded-xl border border-zinc-200 bg-white px-4 py-3 pr-10 text-sm text-zinc-900 shadow-sm transition-colors focus:border-zinc-400 focus:outline-none focus:ring-2 focus:ring-zinc-900/5";
 
   return (
-    <div className="min-h-screen bg-zinc-50 px-4 py-10 text-zinc-900 sm:px-6 lg:px-8">
+    <div className="min-h-screen bg-zinc-100 px-4 py-10 text-zinc-900 sm:px-6 lg:px-8">
       <style jsx global>{`
         @media print {
           @page {
             size: A4 portrait;
-            margin: 7mm;
+            margin: 8mm;
           }
 
           html,
           body {
-            width: 210mm;
-            height: 297mm;
-            margin: 0 !important;
-            padding: 0 !important;
             background: white !important;
             -webkit-print-color-adjust: exact !important;
             print-color-adjust: exact !important;
-          }
-
-          body * {
-            visibility: hidden !important;
-          }
-
-          #print-report,
-          #print-report * {
-            visibility: visible !important;
-          }
-
-          #print-report {
-            position: fixed !important;
-            left: 0 !important;
-            top: 0 !important;
-            width: 196mm !important;
-            min-height: auto !important;
-            max-height: 283mm !important;
-            margin: 0 !important;
-            padding: 0 !important;
-            background: white !important;
-            box-shadow: none !important;
-            border: none !important;
-            overflow: hidden !important;
-            transform: none !important;
           }
 
           .no-print {
             display: none !important;
           }
 
-          .report-card {
-            box-shadow: none !important;
-            page-break-inside: avoid !important;
-            break-inside: avoid !important;
+          .print-container {
+            width: 100% !important;
+            max-width: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
           }
 
-          .print-compact {
-            padding: 13px !important;
+          .report-card {
+            box-shadow: none !important;
+            border: 1px solid #e4e4e7 !important;
+            padding: 14px !important;
+          }
+
+          .print-compact-title {
+            margin-bottom: 8px !important;
+          }
+
+          .print-kpi-grid {
+            gap: 6px !important;
+          }
+
+          .print-kpi-card {
+            padding: 8px !important;
+          }
+
+          .print-kpi-value {
+            font-size: 14px !important;
+          }
+
+          .print-analysis-grid {
+            gap: 8px !important;
+          }
+
+          .print-section-card {
+            padding: 10px !important;
+          }
+
+          .print-hourly {
+            height: 150px !important;
           }
         }
       `}</style>
 
-      <main className="mx-auto max-w-6xl space-y-8">
-        <section className="no-print rounded-3xl border border-zinc-200 bg-white p-8 shadow-sm">
+      <main className="print-container mx-auto max-w-7xl">
+        <section className="no-print mb-8 rounded-3xl border border-zinc-200 bg-white p-6 shadow-sm">
           <div className="mb-8 text-center">
-            <span className="mb-5 inline-flex items-center rounded-full border border-zinc-200 bg-zinc-50 px-3 py-1 text-xs font-medium tracking-wide text-zinc-600">
+            <span className="mb-4 inline-flex items-center rounded-full border border-zinc-200 bg-zinc-50 px-3 py-1 text-xs font-medium tracking-wide text-zinc-600">
               AI-Powered Reporting
             </span>
             <h1 className="text-4xl font-semibold tracking-tight text-zinc-900 sm:text-5xl">
               Excel to PDF Report Generator
             </h1>
-            <p className="mx-auto mt-5 max-w-xl text-base leading-relaxed text-zinc-500 sm:text-lg">
+            <p className="mx-auto mt-4 max-w-2xl text-base leading-relaxed text-zinc-500 sm:text-lg">
               Upload an Excel file and generate a professional one-page PDF report in seconds.
             </p>
           </div>
 
-          <div className="grid gap-6 lg:grid-cols-[1.4fr_1fr]">
+          <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
             <div
               role="button"
               tabIndex={0}
@@ -489,7 +471,7 @@ export default function Home() {
               onDrop={onDrop}
               onDragOver={onDragOver}
               onDragLeave={onDragLeave}
-              className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-16 transition-all duration-200 ${
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-14 transition-all duration-200 ${
                 isDragging
                   ? "scale-[1.01] border-zinc-900 bg-zinc-50"
                   : "border-zinc-200 bg-zinc-50/60 hover:border-zinc-300 hover:bg-zinc-50"
@@ -523,32 +505,30 @@ export default function Home() {
             </div>
 
             <div className="space-y-4">
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-1">
-                <div>
-                  <label htmlFor="report-type" className="mb-2 block text-sm font-medium text-zinc-700">
-                    Report Type
-                  </label>
-                  <select id="report-type" value={reportType} onChange={(event) => setReportType(event.target.value)} className={selectClass}>
-                    {REPORT_TYPES.map((type) => (
-                      <option key={type} value={type}>
-                        {type}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div>
+                <label htmlFor="report-type" className="mb-2 block text-sm font-medium text-zinc-700">
+                  Report Type
+                </label>
+                <select id="report-type" value={reportType} onChange={(event) => setReportType(event.target.value)} className={selectClass}>
+                  {REPORT_TYPES.map((type) => (
+                    <option key={type} value={type}>
+                      {type}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-                <div>
-                  <label htmlFor="language" className="mb-2 block text-sm font-medium text-zinc-700">
-                    Language
-                  </label>
-                  <select id="language" value={language} onChange={(event) => setLanguage(event.target.value)} className={selectClass}>
-                    {LANGUAGES.map((lang) => (
-                      <option key={lang} value={lang}>
-                        {lang}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div>
+                <label htmlFor="language" className="mb-2 block text-sm font-medium text-zinc-700">
+                  Language
+                </label>
+                <select id="language" value={language} onChange={(event) => setLanguage(event.target.value)} className={selectClass}>
+                  {LANGUAGES.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div>
@@ -588,44 +568,69 @@ export default function Home() {
           </div>
         </section>
 
-        {reportData && metrics && (
-          <section id="print-report" className="mx-auto w-full max-w-5xl rounded-3xl border border-zinc-200 bg-white p-8 shadow-sm print:w-[196mm] print:max-w-none print:rounded-none print:p-0">
-            <header className="mb-6 border-b border-zinc-200 pb-5 print:mb-4 print:pb-3">
-              <h2 className="text-3xl font-bold tracking-tight text-zinc-950 print:text-2xl">Sales Report</h2>
-            </header>
+        {reportData ? (
+          <section id="report" className="report-card rounded-3xl border border-zinc-200 bg-white p-6 shadow-sm">
+            <div className="print-compact-title mb-6 flex items-center justify-between">
+              <div>
+                <h2 className="text-3xl font-bold tracking-tight text-zinc-950">Sales Report</h2>
+              </div>
+            </div>
 
-            <section className="report-card print-compact mb-6 rounded-2xl border border-zinc-200 bg-white p-6 print:mb-4 print:rounded-xl">
-              <h3 className="mb-5 text-lg font-bold text-zinc-950 print:mb-3 print:text-base">핵심지표</h3>
-              <div className="grid grid-cols-4 gap-4 print:gap-2.5">
-                {metrics.map((metric) => (
-                  <div key={metric.label} className="rounded-xl border border-zinc-100 bg-zinc-50 p-4 print:p-3">
-                    <p className="text-xs font-medium text-zinc-500 print:text-[10px]">{metric.label}</p>
-                    <p className="mt-2 text-xl font-bold text-zinc-950 print:mt-1 print:text-base">{metric.value}</p>
+            <section className="mb-6">
+              <h3 className="mb-3 text-lg font-bold text-zinc-900">핵심지표</h3>
+              <div className="print-kpi-grid grid grid-cols-2 gap-3 md:grid-cols-4">
+                {kpiItems.map((item) => (
+                  <div key={item.label} className="print-kpi-card rounded-2xl border border-zinc-200 bg-zinc-50 p-4">
+                    <p className="text-xs font-medium text-zinc-500">{item.label}</p>
+                    <p className="print-kpi-value mt-2 text-xl font-bold tracking-tight text-zinc-950">{item.value}</p>
                   </div>
                 ))}
               </div>
             </section>
 
-            <section className="report-card print-compact rounded-2xl border border-zinc-200 bg-white p-6 print:rounded-xl">
-              <h3 className="mb-5 text-lg font-bold text-zinc-950 print:mb-3 print:text-base">판매 분석</h3>
+            <section>
+              <h3 className="mb-3 text-lg font-bold text-zinc-900">판매 분석</h3>
 
-              <div className="grid gap-6 lg:grid-cols-2 print:grid-cols-2 print:gap-4">
-                <div>
-                  <h4 className="mb-4 text-base font-bold text-zinc-950 print:mb-2 print:text-sm">카테고리별 판매</h4>
-                  <CategoryPieChart categoryUnits={reportData.categoryUnits} />
+              <div className="print-analysis-grid grid gap-4 lg:grid-cols-2">
+                <div className="print-section-card rounded-2xl border border-zinc-200 bg-white p-5">
+                  <h4 className="mb-4 text-base font-bold text-zinc-900">카테고리별 판매</h4>
+                  <PieChart sunglasses={reportData.categoryUnits.SUNGLASS} optical={reportData.categoryUnits.OPTICAL} />
                 </div>
 
-                <div>
-                  <h4 className="mb-4 text-base font-bold text-zinc-950 print:mb-2 print:text-sm">판매량 TOP 10</h4>
-                  <TopProductsTable products={reportData.topProducts} />
+                <div className="print-section-card rounded-2xl border border-zinc-200 bg-white p-5">
+                  <h4 className="mb-4 text-base font-bold text-zinc-900">판매량 TOP 10</h4>
+                  <div className="overflow-hidden rounded-xl border border-zinc-200">
+                    <table className="w-full text-left text-sm">
+                      <thead className="bg-zinc-50 text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                        <tr>
+                          <th className="px-3 py-2">Product Name</th>
+                          <th className="px-3 py-2 text-right">Qty</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-100">
+                        {reportData.topProducts.map((product) => (
+                          <tr key={product.name}>
+                            <td className="max-w-[280px] truncate px-3 py-2 font-medium text-zinc-800">{product.name}</td>
+                            <td className="px-3 py-2 text-right font-semibold text-zinc-950">{formatNumber(product.qty)} ea</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               </div>
 
-              <div className="mt-6 print:mt-4">
-                <h4 className="mb-4 text-base font-bold text-zinc-950 print:mb-2 print:text-sm">시간대별 판매흐름</h4>
-                <HourlySalesFlow hourlyUnits={reportData.hourlyUnits} />
+              <div className="print-section-card mt-4 rounded-2xl border border-zinc-200 bg-white p-5">
+                <h4 className="mb-4 text-base font-bold text-zinc-900">시간대별 판매흐름</h4>
+                <div className="print-hourly h-[220px]">
+                  <HourlyLineChart data={reportData.hourlySales} />
+                </div>
               </div>
             </section>
+          </section>
+        ) : (
+          <section className="rounded-3xl border border-dashed border-zinc-300 bg-white p-10 text-center text-zinc-500">
+            Excel 파일과 입점객을 입력한 뒤 Generate Report를 누르면 리포트가 표시됩니다.
           </section>
         )}
       </main>

@@ -261,16 +261,18 @@ function PieChart({ sunglasses, optical }: { sunglasses: number; optical: number
 
 function HourlyLineChart({ data }: { data: HourlySales[] }) {
   const width = 760;
-  const height = 220;
-  const paddingX = 42;
-  const paddingY = 28;
-  const chartWidth = width - paddingX * 2;
-  const chartHeight = height - paddingY * 2;
+  const height = 260;
+  const paddingLeft = 54;
+  const paddingRight = 54;
+  const paddingTop = 34;
+  const paddingBottom = 58;
+  const chartWidth = width - paddingLeft - paddingRight;
+  const chartHeight = height - paddingTop - paddingBottom;
   const maxQty = Math.max(1, ...data.map((item) => item.qty));
 
   const points = data.map((item, index) => {
-    const x = paddingX + (chartWidth / Math.max(1, data.length - 1)) * index;
-    const y = paddingY + chartHeight - (item.qty / maxQty) * chartHeight;
+    const x = paddingLeft + (chartWidth / Math.max(1, data.length - 1)) * index;
+    const y = paddingTop + chartHeight - (item.qty / maxQty) * chartHeight;
     return { ...item, x, y };
   });
 
@@ -279,23 +281,44 @@ function HourlyLineChart({ data }: { data: HourlySales[] }) {
     .join(" ");
 
   return (
-    <div className="w-full overflow-hidden">
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full" preserveAspectRatio="none">
+    <div className="h-full w-full overflow-visible px-2 pb-4 pt-2">
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full overflow-visible" preserveAspectRatio="xMidYMid meet">
         {[0, 0.25, 0.5, 0.75, 1].map((ratio) => {
-          const y = paddingY + chartHeight * ratio;
-          return <line key={ratio} x1={paddingX} y1={y} x2={width - paddingX} y2={y} stroke="#e4e4e7" strokeWidth="1" />;
+          const y = paddingTop + chartHeight * ratio;
+          return (
+            <line
+              key={ratio}
+              x1={paddingLeft}
+              y1={y}
+              x2={width - paddingRight}
+              y2={y}
+              stroke="#e4e4e7"
+              strokeWidth="1"
+            />
+          );
         })}
 
-        <path d={linePath} fill="none" stroke="#2563eb" strokeWidth="4" strokeLinejoin="round" strokeLinecap="round" />
+        <path d={linePath} fill="none" stroke="#2563eb" strokeWidth="5" strokeLinejoin="round" strokeLinecap="round" />
 
-        {points.map((point) => (
-          <g key={point.label}>
-            <circle cx={point.x} cy={point.y} r="5" fill="#2563eb" />
-            <text x={point.x} y={height - 8} textAnchor="middle" className="fill-zinc-500 text-[11px]">
-              {point.label}
-            </text>
-          </g>
-        ))}
+        {points.map((point) => {
+          const valueLabelY = Math.max(16, point.y - 16);
+          return (
+            <g key={point.label}>
+              <circle cx={point.x} cy={point.y} r="7" fill="#2563eb" />
+              <text
+                x={point.x}
+                y={valueLabelY}
+                textAnchor="middle"
+                className="fill-zinc-900 text-[13px] font-bold"
+              >
+                {formatNumber(point.qty)}
+              </text>
+              <text x={point.x} y={height - 18} textAnchor="middle" className="fill-zinc-500 text-[12px]">
+                {point.label}
+              </text>
+            </g>
+          );
+        })}
       </svg>
     </div>
   );
@@ -441,7 +464,8 @@ export default function Home() {
           }
 
           .print-hourly {
-            height: 150px !important;
+            height: 180px !important;
+            overflow: visible !important;
           }
         }
       `}</style>
@@ -622,7 +646,7 @@ export default function Home() {
 
               <div className="print-section-card mt-4 rounded-2xl border border-zinc-200 bg-white p-5">
                 <h4 className="mb-4 text-base font-bold text-zinc-900">시간대별 판매흐름</h4>
-                <div className="print-hourly h-[220px]">
+                <div className="print-hourly h-[280px]">
                   <HourlyLineChart data={reportData.hourlySales} />
                 </div>
               </div>
